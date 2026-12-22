@@ -41,12 +41,24 @@ jobs:
           }
           EOF
 
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#6C4AB6" android:pathData="M54,4a50,50 0,1 1,-0.1 0z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M28,32h52v36H50L36,80V68h-8z"/>
+              <path android:fillColor="#FF9F43" android:pathData="M38,42h32v6H38zM38,54h22v6H38z"/>
+          </vector>
+          EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.READ_SMS"/>
               <uses-permission android:name="android.permission.SEND_SMS"/>
+              <uses-permission android:name="android.permission.READ_CONTACTS"/>
               <uses-feature android:name="android.hardware.telephony" android:required="false"/>
-              <application android:label="My Messages"
+              <application android:label="My Messages" android:icon="@drawable/icon"
                   android:theme="@android:style/Theme.DeviceDefault.DayNight">
                   <activity android:name=".MainActivity" android:exported="true"
                       android:windowSoftInputMode="adjustResize">
@@ -107,13 +119,15 @@ jobs:
 
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
+                  if (getActionBar() != null) getActionBar().hide();
                   if (Build.VERSION.SDK_INT >= 33)
                       registerReceiver(sent, new IntentFilter(SENT), Context.RECEIVER_NOT_EXPORTED);
                   else
                       registerReceiver(sent, new IntentFilter(SENT));
                   showList();
                   requestPermissions(new String[]{"android.permission.READ_SMS",
-                          "android.permission.SEND_SMS"}, 1);
+                          "android.permission.SEND_SMS",
+                      "android.permission.READ_CONTACTS"}, 1);
               }
 
               @Override protected void onResume() {
@@ -173,35 +187,121 @@ jobs:
                   }
               }
 
-              private void refresh() {
+          private static final int PURPLE = 0xFF6C4AB6;
+
+          private String name(String number) {
+              if (checkSelfPermission("android.permission.READ_CONTACTS")
+                      != PackageManager.PERMISSION_GRANTED) return number;
+              Uri u = Uri.withAppendedPath(
+                      android.provider.ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number));
+              try (Cursor c = getContentResolver().query(u, new String[]{"display_name"}, null, null, null)) {
+                  if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+              }
+              return number;
+          }
+
+          private GradientDrawable round(int color, float radius) {
+              GradientDrawable g = new GradientDrawable();
+              g.setColor(color);
+              g.setCornerRadius(radius);
+              return g;
+          }
+
+          private int dp(int v) {
+              return (int) (v * getResources().getDisplayMetrics().density);
+          }
+
+          private TextView header(String text) {
+              TextView h = new TextView(this);
+              h.setText(text);
+              h.setTextSize(22);
+              h.setTextColor(Color.WHITE);
+              h.setBackgroundColor(PURPLE);
+              h.setPadding(dp(20), dp(16), dp(20), dp(16));
+              return h;
+          }
+
+          private void compose() {
+              LinearLayout form = new LinearLayout(this);
+              form.setOrientation(LinearLayout.VERTICAL);
+              EditText to = new EditText(this);
+              to.setHint("Phone number");
+              to.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+              EditText text = new EditText(this);
+              text.setHint("Write a message");
+              form.addView(to);
+              form.addView(text);
+              new AlertDialog.Builder(this)
+                      .setTitle("New message")
+                      .setView(form)
+                      .setNegativeButton("Cancel", null)
+                      .setPositiveButton("Send", (d, w) -> {
+                          String n = to.getText().toString().trim();
+                          String t = text.getText().toString();
+                          if (n.isEmpty() || t.trim().isEmpty()) toast("Enter a number and a message");
+                          else deliver(n, t, -1);
+                      })
+                      .show();
+          }
+
+          private void refresh() {
                   if (openKey == null) showList();
                   else fillChat();
               }
 
-              private void showList() {
-                  openKey = null;
-                  setTitle("My Messages");
-                  load();
-                  List<String> keys = new ArrayList<>(chats.keySet());
-                  List<String> rows = new ArrayList<>();
-                  for (String k : keys) {
-                      Msg m = chats.get(k).get(0);
-                      String preview = m.body.replace('\n', ' ');
-                      if (preview.length() > 60) preview = preview.substring(0, 60) + "…";
-                      rows.add(m.from + "  •  " + DateUtils.getRelativeTimeSpanString(m.date) + "\n" + preview);
+          private void showList() {
+              openKey = null;
+              load();
+              List<String> keys = new ArrayList<>(chats.keySet());
+              ListView list = new ListView(this);
+              list.setAdapter(new ArrayAdapter<String>(this, 0, keys) {
+                  @Override public android.view.View getView(int pos, android.view.View old,
+                          android.view.ViewGroup parent) {
+                      Msg m = chats.get(keys.get(pos)).get(0);
+                      String who = name(m.from);
+                      LinearLayout row = new LinearLayout(MainActivity.this);
+                      row.setPadding(dp(16), dp(12), dp(16), dp(12));
+                      TextView face = new TextView(MainActivity.this);
+                      face.setText(who.isEmpty() ? "?" : who.substring(0, 1).toUpperCase());
+                      face.setTextSize(20);
+                      face.setTextColor(Color.WHITE);
+                      face.setGravity(Gravity.CENTER);
+                      face.setBackground(round(PURPLE, dp(24)));
+                      row.addView(face, new LinearLayout.LayoutParams(dp(48), dp(48)));
+                      TextView info = new TextView(MainActivity.this);
+                      info.setText(who + "\n" + m.body.replace('\n', ' ') + "\n"
+                              + DateUtils.getRelativeTimeSpanString(m.date));
+                      info.setTextSize(15);
+                      info.setMaxLines(3);
+                      info.setPadding(dp(14), 0, 0, 0);
+                      row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+                      return row;
                   }
-                  ListView list = new ListView(this);
-                  list.setFitsSystemWindows(true);
-                  list.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, rows));
-                  list.setOnItemClickListener((p, v, pos, id) -> showChat(keys.get(pos)));
-                  setContentView(list);
-              }
+              });
+              list.setOnItemClickListener((p, v, pos, id) -> showChat(keys.get(pos)));
+              LinearLayout page = new LinearLayout(this);
+              page.setOrientation(LinearLayout.VERTICAL);
+              page.setFitsSystemWindows(true);
+              page.addView(header("My Messages"));
+              page.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+              Button add = new Button(this);
+              add.setText("+ New message");
+              add.setTextColor(Color.WHITE);
+              add.setBackground(round(PURPLE, dp(24)));
+              add.setOnClickListener(v -> compose());
+              LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(-1, dp(48));
+              ap.setMargins(dp(16), dp(8), dp(16), dp(8));
+              page.addView(add, ap);
+              setContentView(page);
+          }
 
               private void showChat(String k) {
                   openKey = k;
                   LinearLayout page = new LinearLayout(this);
                   page.setOrientation(LinearLayout.VERTICAL);
                   page.setFitsSystemWindows(true);
+                  List<Msg> first = chats.get(k);
+                  if (first != null) page.addView(header(name(first.get(0).from)));
                   scroll = new ScrollView(this);
                   bubbles = new LinearLayout(this);
                   bubbles.setOrientation(LinearLayout.VERTICAL);
@@ -210,12 +310,18 @@ jobs:
                   page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
                   LinearLayout bar = new LinearLayout(this);
                   input = new EditText(this);
-                  input.setHint("Text message");
+                  input.setHint("Write a message");
+                  input.setBackground(round(0x22888888, dp(24)));
+                  input.setPadding(dp(18), dp(12), dp(18), dp(12));
+                  bar.setPadding(dp(8), dp(8), dp(8), dp(8));
                   bar.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
                   Button go = new Button(this);
-                  go.setText("Send");
+                  go.setText("➤");
+                  go.setContentDescription("Send");
+                  go.setTextColor(Color.WHITE);
+                  go.setBackground(round(PURPLE, dp(24)));
                   go.setOnClickListener(v -> send());
-                  bar.addView(go);
+                  bar.addView(go, new LinearLayout.LayoutParams(dp(48), dp(48)));
                   page.addView(bar);
                   setContentView(page);
                   fillChat();
@@ -225,7 +331,7 @@ jobs:
                   load();
                   List<Msg> list = chats.get(openKey);
                   if (list == null) { showList(); return; }
-                  setTitle(list.get(0).from);
+                  
                   bubbles.removeAllViews();
                   for (int i = Math.min(list.size(), 200) - 1; i >= 0; i--) {
                       Msg m = list.get(i);
@@ -238,7 +344,7 @@ jobs:
                       t.setPadding(32, 20, 32, 20);
                       t.setMaxWidth(getResources().getDisplayMetrics().widthPixels * 3 / 4);
                       GradientDrawable bg = new GradientDrawable();
-                      bg.setColor(mine ? 0xFF0A7D55 : 0xFFE5E5EA);
+                      bg.setColor(mine ? PURPLE : 0xFFEDE7F6);
                       bg.setCornerRadius(40);
                       t.setBackground(bg);
                       LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
@@ -254,8 +360,12 @@ jobs:
                   List<Msg> list = chats.get(openKey);
                   if (list == null || text.trim().isEmpty()) return;
                   Msg last = list.get(0);
+                  if (deliver(last.from, text, last.sim)) input.setText("");
+              }
+
+              private boolean deliver(String number, String text, int sim) {
                   try {
-                      SmsManager sms = last.sim >= 0 ? SmsManager.getSmsManagerForSubscriptionId(last.sim)
+                      SmsManager sms = sim >= 0 ? SmsManager.getSmsManagerForSubscriptionId(sim)
                               : SmsManager.getDefault();
                       ArrayList<String> parts = sms.divideMessage(text);
                       ArrayList<PendingIntent> results = new ArrayList<>();
@@ -263,10 +373,11 @@ jobs:
                           results.add(PendingIntent.getBroadcast(this, i,
                                   new Intent(SENT).setPackage(getPackageName()),
                                   PendingIntent.FLAG_IMMUTABLE));
-                      sms.sendMultipartTextMessage(last.from, null, parts, results, null);
-                      input.setText("");
+                      sms.sendMultipartTextMessage(number, null, parts, results, null);
+                      return true;
                   } catch (Exception e) {
                       toast("Not sent: " + e.getMessage());
+                      return false;
                   }
               }
 
