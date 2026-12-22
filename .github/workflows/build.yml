@@ -1,0 +1,283 @@
+name: Build SMS app
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/com/example/inbox
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.example.inbox'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.example.inbox'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_SMS"/>
+              <uses-permission android:name="android.permission.SEND_SMS"/>
+              <uses-feature android:name="android.hardware.telephony" android:required="false"/>
+              <application android:label="My Messages"
+                  android:theme="@android:style/Theme.DeviceDefault.DayNight">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/inbox/MainActivity.java <<'EOF'
+          package com.example.inbox;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.database.ContentObserver;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.*;
+          import android.telephony.SmsManager;
+          import android.text.format.DateUtils;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private static final String SENT = "com.example.inbox.SENT";
+              private static final Uri SMS = Uri.parse("content://sms");
+
+              private static class Msg {
+                  String from, body;
+                  long date;
+                  int type, sim;
+              }
+
+              // newest conversation first, newest message first
+              private final LinkedHashMap<String, List<Msg>> chats = new LinkedHashMap<>();
+              private String openKey;
+              private EditText input;
+              private LinearLayout bubbles;
+              private ScrollView scroll;
+
+              private final BroadcastReceiver sent = new BroadcastReceiver() {
+                  @Override public void onReceive(Context c, Intent i) {
+                      if (getResultCode() != RESULT_OK) toast("Not sent. Check airtime and network.");
+                      refresh();
+                  }
+              };
+
+              private final ContentObserver watcher = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                  @Override public void onChange(boolean self) { refresh(); }
+              };
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (Build.VERSION.SDK_INT >= 33)
+                      registerReceiver(sent, new IntentFilter(SENT), Context.RECEIVER_NOT_EXPORTED);
+                  else
+                      registerReceiver(sent, new IntentFilter(SENT));
+                  showList();
+                  requestPermissions(new String[]{"android.permission.READ_SMS",
+                          "android.permission.SEND_SMS"}, 1);
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  if (canRead()) getContentResolver().registerContentObserver(SMS, true, watcher);
+                  refresh();
+              }
+
+              @Override protected void onPause() {
+                  getContentResolver().unregisterContentObserver(watcher);
+                  super.onPause();
+              }
+
+              @Override protected void onDestroy() {
+                  unregisterReceiver(sent);
+                  super.onDestroy();
+              }
+
+              @Override public void onRequestPermissionsResult(int r, String[] p, int[] g) {
+                  if (canRead()) getContentResolver().registerContentObserver(SMS, true, watcher);
+                  else toast("Allow SMS permission to see messages");
+                  refresh();
+              }
+
+              @Override public void onBackPressed() {
+                  if (openKey != null) showList();
+                  else super.onBackPressed();
+              }
+
+              private boolean canRead() {
+                  return checkSelfPermission("android.permission.READ_SMS") == PackageManager.PERMISSION_GRANTED;
+              }
+
+              // match 07... and +2547... as the same person
+              private String key(String a) {
+                  String d = a.replaceAll("[^0-9]", "");
+                  if (a.matches("[+0-9 ()-]+") && d.length() >= 9) return d.substring(d.length() - 9);
+                  return a;
+              }
+
+              private void load() {
+                  chats.clear();
+                  if (!canRead()) return;
+                  try (Cursor c = getContentResolver().query(SMS, null, null, null, "date DESC")) {
+                      int count = 0;
+                      while (c != null && c.moveToNext() && count++ < 2000) {
+                          Msg m = new Msg();
+                          m.from = c.getString(c.getColumnIndexOrThrow("address"));
+                          m.body = c.getString(c.getColumnIndexOrThrow("body"));
+                          m.date = c.getLong(c.getColumnIndexOrThrow("date"));
+                          m.type = c.getInt(c.getColumnIndexOrThrow("type"));
+                          int s = c.getColumnIndex("sub_id");
+                          m.sim = s < 0 ? -1 : c.getInt(s);
+                          if (m.from == null || m.type == 3) continue; // skip drafts
+                          chats.computeIfAbsent(key(m.from), k -> new ArrayList<>()).add(m);
+                      }
+                  }
+              }
+
+              private void refresh() {
+                  if (openKey == null) showList();
+                  else fillChat();
+              }
+
+              private void showList() {
+                  openKey = null;
+                  setTitle("My Messages");
+                  load();
+                  List<String> keys = new ArrayList<>(chats.keySet());
+                  List<String> rows = new ArrayList<>();
+                  for (String k : keys) {
+                      Msg m = chats.get(k).get(0);
+                      String preview = m.body.replace('\n', ' ');
+                      if (preview.length() > 60) preview = preview.substring(0, 60) + "…";
+                      rows.add(m.from + "  •  " + DateUtils.getRelativeTimeSpanString(m.date) + "\n" + preview);
+                  }
+                  ListView list = new ListView(this);
+                  list.setFitsSystemWindows(true);
+                  list.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, rows));
+                  list.setOnItemClickListener((p, v, pos, id) -> showChat(keys.get(pos)));
+                  setContentView(list);
+              }
+
+              private void showChat(String k) {
+                  openKey = k;
+                  LinearLayout page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setFitsSystemWindows(true);
+                  scroll = new ScrollView(this);
+                  bubbles = new LinearLayout(this);
+                  bubbles.setOrientation(LinearLayout.VERTICAL);
+                  bubbles.setPadding(24, 24, 24, 24);
+                  scroll.addView(bubbles);
+                  page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  LinearLayout bar = new LinearLayout(this);
+                  input = new EditText(this);
+                  input.setHint("Text message");
+                  bar.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
+                  Button go = new Button(this);
+                  go.setText("Send");
+                  go.setOnClickListener(v -> send());
+                  bar.addView(go);
+                  page.addView(bar);
+                  setContentView(page);
+                  fillChat();
+              }
+
+              private void fillChat() {
+                  load();
+                  List<Msg> list = chats.get(openKey);
+                  if (list == null) { showList(); return; }
+                  setTitle(list.get(0).from);
+                  bubbles.removeAllViews();
+                  for (int i = Math.min(list.size(), 200) - 1; i >= 0; i--) {
+                      Msg m = list.get(i);
+                      boolean mine = m.type != 1;
+                      TextView t = new TextView(this);
+                      String note = m.type == 5 ? "\nNot sent" : "";
+                      t.setText(m.body + note);
+                      t.setTextSize(16);
+                      t.setTextColor(mine ? Color.WHITE : Color.BLACK);
+                      t.setPadding(32, 20, 32, 20);
+                      t.setMaxWidth(getResources().getDisplayMetrics().widthPixels * 3 / 4);
+                      GradientDrawable bg = new GradientDrawable();
+                      bg.setColor(mine ? 0xFF0A7D55 : 0xFFE5E5EA);
+                      bg.setCornerRadius(40);
+                      t.setBackground(bg);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                      lp.gravity = mine ? Gravity.END : Gravity.START;
+                      lp.topMargin = 12;
+                      bubbles.addView(t, lp);
+                  }
+                  scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+              }
+
+              private void send() {
+                  String text = input.getText().toString();
+                  List<Msg> list = chats.get(openKey);
+                  if (list == null || text.trim().isEmpty()) return;
+                  Msg last = list.get(0);
+                  try {
+                      SmsManager sms = last.sim >= 0 ? SmsManager.getSmsManagerForSubscriptionId(last.sim)
+                              : SmsManager.getDefault();
+                      ArrayList<String> parts = sms.divideMessage(text);
+                      ArrayList<PendingIntent> results = new ArrayList<>();
+                      for (int i = 0; i < parts.size(); i++)
+                          results.add(PendingIntent.getBroadcast(this, i,
+                                  new Intent(SENT).setPackage(getPackageName()),
+                                  PendingIntent.FLAG_IMMUTABLE));
+                      sms.sendMultipartTextMessage(last.from, null, parts, results, null);
+                      input.setText("");
+                  } catch (Exception e) {
+                      toast("Not sent: " + e.getMessage());
+                  }
+              }
+
+              private void toast(String s) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-messages-app
+          path: app/build/outputs/apk/debug/app-debug.apk
